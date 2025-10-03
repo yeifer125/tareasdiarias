@@ -13,54 +13,35 @@ class TareaViewModel(private val tareaDao: TareaDao) : ViewModel() {
     private val _tareas = MutableStateFlow<List<Tarea>>(emptyList())
     val tareas: StateFlow<List<Tarea>> = _tareas
 
-    private val _precioPorHora = MutableStateFlow(1400.0) // valor inicial por defecto en colones
-    val precioPorHora: StateFlow<Double> = _precioPorHora
-
     init {
         viewModelScope.launch {
             _tareas.value = tareaDao.obtenerTareas()
         }
     }
 
-    fun agregarTarea(nombre: String, hora: Double) {
-        val nuevaTarea = Tarea(nombre = nombre, hora = hora)
+    fun agregarTarea(tarea: Tarea) {
         viewModelScope.launch {
-            tareaDao.insertarTarea(nuevaTarea)
-            _tareas.value = tareaDao.obtenerTareas()
+            tareaDao.insertarTarea(tarea)
+            // Agregar solo la nueva tarea a la lista actual
+            _tareas.value = _tareas.value + tarea
         }
     }
 
-    fun editarTarea(tarea: Tarea, nuevoNombre: String, nuevasHoras: Double) {
-        val tareaEditada = tarea.copy(nombre = nuevoNombre, hora = nuevasHoras)
+    fun actualizarHoras(firestoreId: String, nuevasHoras: Double, completada: Boolean) {
         viewModelScope.launch {
-            tareaDao.actualizarTarea(tareaEditada)
-            _tareas.value = tareaDao.obtenerTareas()
+            tareaDao.actualizarHoras(firestoreId, nuevasHoras, completada)
+            // Actualizar solo la tarea correspondiente en la lista
+            _tareas.value = _tareas.value.map { tarea ->
+                if (tarea.firestoreId == firestoreId) {
+                    tarea.copy(hora = nuevasHoras, completada = completada)
+                } else tarea
+            }
         }
     }
 
-    fun eliminarTarea(tarea: Tarea) {
+    fun actualizarListaDesdeFirestore(tareasFirestore: List<Tarea>) {
         viewModelScope.launch {
-            tareaDao.eliminarTarea(tarea)
-            _tareas.value = tareaDao.obtenerTareas()
+            _tareas.value = tareasFirestore
         }
-    }
-
-    fun eliminarTodasTareas() {
-        viewModelScope.launch {
-            tareaDao.eliminarTodasTareas()
-            _tareas.value = emptyList()
-        }
-    }
-
-    fun setPrecioPorHora(precio: Double) {
-        _precioPorHora.value = precio
-    }
-
-    fun totalHoras(): Double {
-        return _tareas.value.sumOf { it.hora }
-    }
-
-    fun costoTotal(): Double {
-        return totalHoras() * _precioPorHora.value
     }
 }

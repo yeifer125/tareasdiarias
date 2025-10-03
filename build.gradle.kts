@@ -1,22 +1,15 @@
-// Root build.gradle.kts
-plugins {
-    // No aplica plugins aquí salvo los de Kotlin y Android en los módulos
-}
-
 buildscript {
     repositories {
         google()
         mavenCentral()
     }
     dependencies {
-        classpath("com.android.tools.build:gradle:8.3.0") // última estable
-        classpath(kotlin("gradle-plugin", version = "1.9.10"))
+        classpath("com.android.tools.build:gradle:8.3.0")              // Android Gradle Plugin
+        classpath(kotlin("gradle-plugin", version = "1.9.10"))         // Kotlin plugin
+        classpath("com.google.gms:google-services:4.4.0")              // Google Services (Firebase)
     }
 }
 
-allprojects {
-    repositories {
-        google()
-        mavenCentral()
-    }
+tasks.register("clean", Delete::class) {
+    delete(rootProject.buildDir)
 }

@@ -1,53 +1,138 @@
 package com.carbonato.tareasdiarias
 
-import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
-import androidx.room.Room
 import com.carbonato.tareasdiarias.data.Tarea
 import com.carbonato.tareasdiarias.data.TareaDatabase
 import com.carbonato.tareasdiarias.viewmodel.TareaViewModel
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.messaging.FirebaseMessaging
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: TareaViewModel
+    private val dbFirestore = FirebaseFirestore.getInstance()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val db = Room.databaseBuilder(
-            applicationContext,
-            TareaDatabase::class.java,
-            "tareas_db"
-        ).build()
-
+        // Inicializar Room y ViewModel
+        val db = TareaDatabase.getDatabase(applicationContext)
         viewModel = TareaViewModel(db.tareaDao())
 
+        // Suscribirse al topic "tareas" para recibir mensajes data-only
+        FirebaseMessaging.getInstance().subscribeToTopic("tareas")
+            .addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    Log.d("FCM_TEST", "✅ Suscrito al topic 'tareas'")
+                } else {
+                    Log.e("FCM_TEST", "❌ Error al suscribirse al topic", task.exception)
+                }
+            }
+
+        // Escuchar cambios de Firestore para sincronización
+        dbFirestore.collection("tareas")
+            .addSnapshotListener { snapshots, _ ->
+                snapshots?.let { snap ->
+                    val listaTareas = snap.documents.map { doc ->
+                        val firestoreId = doc.id
+                        val nombre = doc.getString("nombre") ?: ""
+                        val hora = doc.getDouble("hora") ?: 0.0
+                        val completada = doc.getBoolean("completada") ?: false
+                        Tarea(
+                            id = 0,
+                            firestoreId = firestoreId,
+                            nombre = nombre,
+                            hora = hora,
+                            completada = completada
+                        )
+                    }
+                    viewModel.actualizarListaDesdeFirestore(listaTareas)
+                }
+            }
+
+        // Configurar Compose
         setContent {
             MaterialTheme {
-                TareaScreen(viewModel)
+                TareaScreen(
+                    viewModel = viewModel,
+                    onActualizarHoras = { tarea, nuevasHoras ->
+                        val completada = nuevasHoras > 0
+                        viewModel.actualizarHoras(tarea.firestoreId, nuevasHoras, completada)
+
+                        CoroutineScope(Dispatchers.IO).launch {
+                            dbFirestore.collection("tareas")
+                                .document(tarea.firestoreId)
+                                .set(
+                                    mapOf(
+                                        "nombre" to tarea.nombre,
+                                        "hora" to nuevasHoras,
+                                        "completada" to completada
+                                    )
+                                )
+                        }
+                    },
+                    onAgregarTarea = { nombre ->
+                        val nuevaTarea = Tarea(nombre = nombre, hora = 0.0)
+                        viewModel.agregarTarea(nuevaTarea)
+
+                        CoroutineScope(Dispatchers.IO).launch {
+                            dbFirestore.collection("tareas")
+                                .document(nuevaTarea.firestoreId)
+                                .set(
+                                    mapOf(
+                                        "nombre" to nuevaTarea.nombre,
+                                        "hora" to nuevaTarea.hora,
+                                        "completada" to nuevaTarea.completada
+                                    )
+                                )
+                        }
+                    }
+                )
             }
         }
     }
 }
 
 @Composable
-fun TareaScreen(viewModel: TareaViewModel) {
+fun TareaScreen(
+    viewModel: TareaViewModel,
+    onActualizarHoras: (Tarea, Double) -> Unit,
+    onAgregarTarea: (String) -> Unit
+) {
     var nombre by remember { mutableStateOf("") }
-    var hora by remember { mutableStateOf("") }
-    var mostrarConfig by remember { mutableStateOf(false) }
     val tareas by viewModel.tareas.collectAsState()
-    val precioPorHora by viewModel.precioPorHora.collectAsState()
-    val context = LocalContext.current
+
+    // Total de horas completadas dinámico
+    val totalHorasCompletadas by remember(tareas) {
+        derivedStateOf {
+            tareas.filter { it.completada }.sumOf { it.hora }
+        }
+    }
+
+    // Ordenar tareas: primero activas (no completadas), luego completadas
+    val tareasOrdenadas by remember(tareas) {
+        derivedStateOf {
+            tareas.sortedWith(compareBy({ it.completada }, { it.hora }))
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -56,22 +141,6 @@ fun TareaScreen(viewModel: TareaViewModel) {
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Button(onClick = { mostrarConfig = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("⚙ Configuración")
-            }
-
-            if (mostrarConfig) {
-                ConfiguracionDialog(
-                    precioActual = precioPorHora,
-                    onGuardarPrecio = { viewModel.setPrecioPorHora(it) },
-                    onEliminarTodas = { viewModel.eliminarTodasTareas() },
-                    onImportar = { texto -> importarTareas(viewModel, texto) },
-                    onCerrar = { mostrarConfig = false }
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
             OutlinedTextField(
                 value = nombre,
                 onValueChange = { nombre = it },
@@ -81,211 +150,90 @@ fun TareaScreen(viewModel: TareaViewModel) {
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            OutlinedTextField(
-                value = hora,
-                onValueChange = { hora = it },
-                label = { Text("Horas") },
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
             Button(onClick = {
-                val horasDouble = hora.toDoubleOrNull()
-                if (nombre.isNotBlank() && horasDouble != null) {
-                    viewModel.agregarTarea(nombre, horasDouble)
+                if (nombre.isNotBlank()) {
+                    onAgregarTarea(nombre)
                     nombre = ""
-                    hora = ""
                 }
             }, modifier = Modifier.fillMaxWidth()) {
                 Text("Agregar tarea")
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            Button(onClick = {
-                exportarTareas(context, tareas, viewModel.totalHoras(), viewModel.costoTotal())
-            }, modifier = Modifier.fillMaxWidth()) {
-                Text("Exportar tareas")
-            }
-        }
-
-        items(tareas) { tarea ->
-            TareaItem(
-                tarea = tarea,
-                onEditar = { nuevoNombre, nuevasHoras ->
-                    viewModel.editarTarea(tarea, nuevoNombre, nuevasHoras)
-                }
+            // Mostrar total de horas completadas
+            Text(
+                text = "Total de horas completadas: $totalHorasCompletadas",
+                style = MaterialTheme.typography.titleMedium
             )
         }
 
-        item {
-            Spacer(modifier = Modifier.height(16.dp))
-            Text("Total de horas: ${viewModel.totalHoras()}")
-            Text("Costo total: ₡${viewModel.costoTotal()}")
+        items(tareasOrdenadas) { tarea ->
+            TareaItem(tarea, onActualizarHoras)
         }
     }
 }
 
+
 @Composable
-fun TareaItem(tarea: Tarea, onEditar: (String, Double) -> Unit) {
-    var mostrarEditar by remember { mutableStateOf(false) }
-    var nombre by remember { mutableStateOf(tarea.nombre) }
-    var horas by remember { mutableStateOf(tarea.hora.toString()) }
+fun TareaItem(tarea: Tarea, onActualizarHoras: (Tarea, Double) -> Unit) {
+    var mostrarDialogo by remember { mutableStateOf(false) }
+    var nuevasHoras by remember { mutableStateOf(tarea.hora.toString()) }
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
         elevation = CardDefaults.cardElevation(4.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(text = "Tarea: ${tarea.nombre}", style = MaterialTheme.typography.titleMedium)
-            Text(text = "Horas: ${tarea.hora}", style = MaterialTheme.typography.bodyMedium)
+        Column(
+            modifier = Modifier
+                .padding(16.dp)
+                .background(if (tarea.completada) Color(0xFFD3FFD3) else Color.White)
+        ) {
+            Text(
+                text = "Tarea: ${tarea.nombre}",
+                style = MaterialTheme.typography.titleMedium,
+                textDecoration = if (tarea.completada) TextDecoration.LineThrough else TextDecoration.None
+            )
+            Text(
+                text = "Horas: ${tarea.hora}",
+                style = MaterialTheme.typography.bodyMedium
+            )
+
+            if (tarea.completada) {
+                Text("✅ Completada", color = Color.Green)
+            }
 
             Spacer(modifier = Modifier.height(8.dp))
-
-            Button(onClick = { mostrarEditar = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("Editar")
+            Button(onClick = { mostrarDialogo = true }) {
+                Text("Editar horas")
             }
+        }
+    }
 
-            if (mostrarEditar) {
-                OutlinedTextField(
-                    value = nombre,
-                    onValueChange = { nombre = it },
-                    label = { Text("Nombre") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = horas,
-                    onValueChange = { horas = it },
-                    label = { Text("Horas") },
-                    modifier = Modifier.fillMaxWidth()
-                )
+    if (mostrarDialogo) {
+        AlertDialog(
+            onDismissRequest = { mostrarDialogo = false },
+            confirmButton = {
                 Button(onClick = {
-                    val nuevasHoras = horas.toDoubleOrNull()
-                    if (nombre.isNotBlank() && nuevasHoras != null) {
-                        onEditar(nombre, nuevasHoras)
-                        mostrarEditar = false
+                    val horas = nuevasHoras.toDoubleOrNull()
+                    if (horas != null && horas >= 0) {
+                        onActualizarHoras(tarea, horas)
+                        mostrarDialogo = false
                     }
-                }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Guardar cambios")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun ConfiguracionDialog(
-    precioActual: Double,
-    onGuardarPrecio: (Double) -> Unit,
-    onEliminarTodas: () -> Unit,
-    onImportar: (String) -> Unit,
-    onCerrar: () -> Unit
-) {
-    var precio by remember { mutableStateOf(precioActual.toString()) }
-    var textoImportar by remember { mutableStateOf("") }
-    var mostrarImportar by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onCerrar,
-        title = { Text("Configuración") },
-        text = {
-            Column {
+                }) { Text("Guardar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { mostrarDialogo = false }) { Text("Cancelar") }
+            },
+            title = { Text("Editar horas") },
+            text = {
                 OutlinedTextField(
-                    value = precio,
-                    onValueChange = { precio = it },
-                    label = { Text("Precio por hora") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    value = nuevasHoras,
+                    onValueChange = { nuevasHoras = it },
+                    label = { Text("Horas trabajadas") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
-                Spacer(modifier = Modifier.height(16.dp))
-                Button(onClick = { onEliminarTodas() }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Eliminar todas las tareas")
-                }
-                Spacer(modifier = Modifier.height(16.dp))
-                Button(onClick = { mostrarImportar = !mostrarImportar }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Importar tareas desde texto")
-                }
-                if (mostrarImportar) {
-                    OutlinedTextField(
-                        value = textoImportar,
-                        onValueChange = { textoImportar = it },
-                        label = { Text("Pega aquí tu texto") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(150.dp),
-                        maxLines = 10
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(onClick = {
-                        onImportar(textoImportar)
-                        mostrarImportar = false
-                    }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Importar")
-                    }
-                }
             }
-        },
-        confirmButton = {
-            Button(onClick = {
-                onGuardarPrecio(precio.toDoubleOrNull() ?: precioActual)
-                onCerrar()
-            }) {
-                Text("Guardar")
-            }
-        },
-        dismissButton = {
-            Button(onClick = onCerrar) {
-                Text("Cancelar")
-            }
-        }
-    )
-}
-
-// Exportar tareas como texto plano
-fun exportarTareas(
-    context: android.content.Context,
-    tareas: List<Tarea>,
-    totalHoras: Double,
-    costoTotal: Double
-) {
-    val texto = StringBuilder()
-    tareas.forEachIndexed { index, tarea ->
-        texto.append("${index + 1}. ${tarea.nombre} - ${tarea.hora} horas\n")
-    }
-    texto.append("\nTotal de horas: $totalHoras")
-    texto.append("\nCosto total: ₡$costoTotal")
-
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_TEXT, texto.toString())
-    }
-    context.startActivity(Intent.createChooser(intent, "Compartir tareas"))
-}
-
-// Importar tareas desde texto plano, ambos formatos
-fun importarTareas(viewModel: TareaViewModel, texto: String) {
-    val lineas = texto.lines()
-    lineas.forEach { linea ->
-        val trimmed = linea.trim()
-        if (trimmed.isNotEmpty()) {
-            // Formato completo: "1. tarea - 2 horas"
-            val regexCompleto = Regex("""\d+\.\s*(.+?)\s*-\s*([\d.]+)\s*horas""")
-            val matchCompleto = regexCompleto.matchEntire(trimmed)
-            if (matchCompleto != null) {
-                val nombre = matchCompleto.groupValues[1]
-                val horas = matchCompleto.groupValues[2].toDoubleOrNull() ?: 1.0
-                viewModel.agregarTarea(nombre, horas)
-            } else {
-                // Formato simple: "1 tarea"
-                val regexSimple = Regex("""\d+\s+(.+)""")
-                val matchSimple = regexSimple.matchEntire(trimmed)
-                if (matchSimple != null) {
-                    val nombre = matchSimple.groupValues[1]
-                    viewModel.agregarTarea(nombre, 0.0)// horas por defecto
-                }
-            }
-        }
+        )
     }
 }
